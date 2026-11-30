@@ -6,7 +6,25 @@ from torch_geometric.utils import negative_sampling
 from sklearn.metrics import roc_auc_score, average_precision_score
 import xgboost as xgb
 import numpy as np
+import joblib
 from model import HeteroGraphSAGE, LinkPredictor
+
+
+def get_edge_features(edges, embeddings):
+    """
+    Construct link features from node embeddings using element-wise (Hadamard) product.
+    This is the canonical feature construction shared between training and inference.
+
+    Args:
+        edges: numpy array of shape [2, num_edges] with (source, target) indices
+        embeddings: numpy array of shape [num_nodes, embed_dim]
+    Returns:
+        numpy array of shape [num_edges, embed_dim]
+    """
+    src_emb = embeddings[edges[0]]
+    tgt_emb = embeddings[edges[1]]
+    return src_emb * tgt_emb  # Hadamard product
+
 
 def train_graph_rx():
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -122,7 +140,7 @@ def train_graph_rx():
 
     print(f"Training completed! Best Validation ROC-AUC: {best_val_auc:.4f}. Checkpoint saved.")
 
-    # 6. Train XGBoost Classifier on GNN Embeddings (Synopsis Requirement)
+    # 6. Train XGBoost Classifier on GNN Embeddings
     print("\nTraining XGBoost Link Scorer on GNN Embeddings...")
     model.eval()
     with torch.no_grad():
@@ -138,18 +156,21 @@ def train_graph_rx():
     ).cpu().numpy()
 
     # Feature engineering: Element-wise product of source and target node embeddings
-    def get_features(edges, embeddings):
-        src_emb = embeddings[edges[0]]
-        tgt_emb = embeddings[edges[1]]
-        return src_emb * tgt_emb  # Hadamard product
-
-    X_pos = get_features(pos_edges, entity_emb)
-    X_neg = get_features(neg_edges, entity_emb)
+    X_pos = get_edge_features(pos_edges, entity_emb)
+    X_neg = get_edge_features(neg_edges, entity_emb)
     X_train = np.vstack([X_pos, X_neg])
     y_train = np.hstack([np.ones(X_pos.shape[0]), np.zeros(X_neg.shape[0])])
 
     xgb_model = xgb.XGBClassifier(n_estimators=100, max_depth=5, learning_rate=0.05, random_state=42)
     xgb_model.fit(X_train, y_train)
+
+    # --- Save XGBoost model and embeddings for inference ---
+    joblib.dump(xgb_model, "models/xgb_model.joblib")
+    np.save("models/gnn_embeddings.npy", entity_emb)
+    print("XGBoost model saved to models/xgb_model.joblib")
+    print(f"GNN embeddings saved to models/gnn_embeddings.npy (shape: {entity_emb.shape})")
+    print(f"XGBoost classes: {xgb_model.classes_}")
+    print(f"Embedding dim: {entity_emb.shape[1]}, XGBoost n_features: {xgb_model.n_features_in_}")
 
     # Evaluate XGBoost on Test Set
     test_pos_edges = test_data['entity', 'CpD', 'entity'].edge_index.cpu().numpy()
@@ -159,8 +180,8 @@ def train_graph_rx():
         num_neg_samples=test_pos_edges.shape[1]
     ).cpu().numpy()
 
-    X_test_pos = get_features(test_pos_edges, entity_emb)
-    X_test_neg = get_features(test_neg_edges, entity_emb)
+    X_test_pos = get_edge_features(test_pos_edges, entity_emb)
+    X_test_neg = get_edge_features(test_neg_edges, entity_emb)
     X_test = np.vstack([X_test_pos, X_test_neg])
     y_test = np.hstack([np.ones(X_test_pos.shape[0]), np.zeros(X_test_neg.shape[0])])
 
@@ -169,6 +190,21 @@ def train_graph_rx():
     test_ap = average_precision_score(y_test, test_preds)
 
     print(f"XGBoost Final Test ROC-AUC: {test_auc:.4f} | Test AP: {test_ap:.4f}")
+
+    # Save evaluation metadata
+    eval_meta = {
+        'val_auc_gnn': best_val_auc,
+        'test_auc_xgb': test_auc,
+        'test_ap_xgb': test_ap,
+        'embedding_dim': int(entity_emb.shape[1]),
+        'num_nodes': int(entity_emb.shape[0]),
+        'xgb_classes': xgb_model.classes_.tolist(),
+        'feature_construction': 'hadamard_product',
+        'xgb_n_features': int(xgb_model.n_features_in_),
+    }
+    joblib.dump(eval_meta, "models/eval_metadata.joblib")
+    print(f"Evaluation metadata saved to models/eval_metadata.joblib")
+
     print("Module 3 completed successfully!")
 
 if __name__ == "__main__":
